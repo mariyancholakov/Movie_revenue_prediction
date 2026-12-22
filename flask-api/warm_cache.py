@@ -27,10 +27,15 @@ from datetime import datetime, timezone
 # Relative paths in app.py (model + data) assume flask-api is the cwd.
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
-from app import predict_for, showing_now  # noqa: E402  (after chdir)
+import scraper  # noqa: E402  (after chdir)
+from app import predict_for, showing_now  # noqa: E402
 
 LOG_FILE = 'logs/pipeline.log'
 DELAY = float(os.getenv('WARM_DELAY_SECONDS', '2.0'))
+# A film takes up to 16 Mojo pages; read in a burst, a full list of them gets
+# throttled halfway.
+scraper.MOJO_PAUSE = 1.0
+scraper.MOJO_RETRY_WAITS = (60, 180)
 
 
 def log(msg):
@@ -52,6 +57,8 @@ def main():
 
     warmed = fresh = failed = broken = 0
     for m in movies:
+        if broken >= 3:
+            scraper.MOJO_RETRY_WAITS = ()  # down or blocking us: don't wait on every film
         tid, title = m['tmdb_id'], m['title']
         try:
             payload, status = predict_for(tid)

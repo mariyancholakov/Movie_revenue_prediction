@@ -49,7 +49,7 @@ jobs:
   warm-cache:
     if: github.event.schedule == '0 6 * * *' || inputs.job == 'warm-cache'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
