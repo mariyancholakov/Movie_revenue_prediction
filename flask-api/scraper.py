@@ -1,10 +1,7 @@
 import requests
 from bs4 import BeautifulSoup
-import pandas as pd
 import numpy as np
 from scipy.optimize import curve_fit
-from io import StringIO
-import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -12,7 +9,8 @@ from dotenv import load_dotenv
 import os
 
 from model_lib import franchise_row
-from mojo_parse import weekend_table
+from mojo_parse import (LayoutError, domestic_opening, domestic_release_path, original_group_path,
+                        weekend_frame, weekend_table)
 from ttl_cache import MISSING, TTLCache
 
 HEADERS = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'}
@@ -251,17 +249,34 @@ def get_movie_page(tmdb_id, cast_limit=6):
         'vote_average': round(data.get('vote_average', 0), 1) if vote_count > 50 else None,
     }, 200
 
+# Seconds to wait before each Mojo request, and between tries when it throttles
+# us (503s that last minutes). Zero for a visitor, who gets the cached result
+# instead; the warm-cache job, which reads hundreds of pages in a row, sets both.
+MOJO_PAUSE = 0
+MOJO_RETRY_WAITS = ()
+
+
+def _mojo_get(path):
+    """GET a Box Office Mojo path. The response, or None if it didn't answer."""
+    for wait in (*MOJO_RETRY_WAITS, None):
+        time.sleep(MOJO_PAUSE)
+        try:
+            response = requests.get(f"https://www.boxofficemojo.com{path}", headers=HEADERS, timeout=10)
+        except requests.RequestException as e:
+            print(f"[mojo] request failed for {path}: {e}")
+            response = None
+        if wait is None or (response is not None and response.status_code not in (429, 502, 503, 504)):
+            return response
+        time.sleep(wait)
+
+
 def get_title_page(imdb_id, with_status=False):
     """Fetch and parse a film's Box Office Mojo title page. Returns None on any
     failure, or (page or None, HTTP status or None) with with_status=True, so
     callers can tell "Mojo has no page for this film" (404) from "Mojo is down
-    or blocking us". Pass the page to get_opening_weekend / get_weekly_grossing
-    so a prediction downloads it once instead of once per helper."""
-    url = f"https://www.boxofficemojo.com/title/{imdb_id}/"
-    try:
-        response = requests.get(url, headers=HEADERS, timeout=10)
-    except requests.RequestException as e:
-        print(f"[mojo] title-page request failed for {imdb_id}: {e}")
+    or blocking us"."""
+    response = _mojo_get(f'/title/{imdb_id}/')
+    if response is None:
         return (None, None) if with_status else None
     page = BeautifulSoup(response.text, 'html.parser') if response.status_code == 200 else None
     return (page, response.status_code) if with_status else page
@@ -269,60 +284,44 @@ def get_title_page(imdb_id, with_status=False):
 def get_mojo_page(path):
     """Any Box Office Mojo page by path (e.g. a release group), parsed.
     None on any failure."""
-    try:
-        response = requests.get(f"https://www.boxofficemojo.com{path}", headers=HEADERS, timeout=10)
-    except requests.RequestException as e:
-        print(f"[mojo] request failed for {path}: {e}")
+    response = _mojo_get(path)
+    ok = response is not None and response.status_code == 200
+    return BeautifulSoup(response.text, 'html.parser') if ok else None
+
+class MojoUnavailable(ConnectionError):
+    """Box Office Mojo didn't answer for a page a prediction needs."""
+
+
+def get_market_page(title_page):
+    """The page listing a film's markets (its original US release among them):
+    the original release group's for a title with re-releases, else the title
+    page itself. Raises MojoUnavailable if it can't be fetched."""
+    group = original_group_path(title_page)
+    if not group:
+        return title_page
+    page = get_mojo_page(group)
+    if page is None:
+        raise MojoUnavailable(f"Box Office Mojo release group {group} unavailable")
+    return page
+
+
+def get_weekly_grossing(market_page):
+    """The raw weekend table of the original US release (mojo_parse.
+    weekend_frame), from get_market_page()'s page; None for a film without a
+    US opening. Raises rather than return None when the table can't be had: a
+    film that has opened always has one, and "no weekends yet" would be
+    stored as a fact and move the forecast."""
+    path = domestic_release_path(market_page)
+    if not path or not domestic_opening(market_page):
         return None
-    return BeautifulSoup(response.text, 'html.parser') if response.status_code == 200 else None
+    page = get_mojo_page(path)
+    if page is None:
+        raise MojoUnavailable(f"Box Office Mojo weekend page {path} unavailable")
+    df = weekend_frame(page)
+    if df is None:
+        raise LayoutError(f"no weekend table on Box Office Mojo's {path}")
+    return df
 
-def get_opening_weekend(imdb_id, title_page=None):
-    """Scrape opening weekend from Box Office Mojo. Returns None on any failure."""
-    soup = title_page if title_page is not None else get_title_page(imdb_id)
-    if soup is None:
-        return None
-    all_spans = soup.find_all('span')
-    for i, span in enumerate(all_spans):
-        if span.get_text(strip=True) == 'Domestic Opening':
-            for j in range(i+1, min(i+5, len(all_spans))):
-                if 'money' in all_spans[j].get('class', []):
-                    value = all_spans[j].get_text().strip().replace('$','').replace(',','')
-                    try:
-                        return int(value)
-                    except ValueError:
-                        return None
-    return None
-
-def get_weekly_grossing(imdb_id, title_page=None):
-    """Scrape weekly grossing data from Box Office Mojo. Returns None on any failure."""
-    soup = title_page if title_page is not None else get_title_page(imdb_id)
-    if soup is None:
-        return None
-    try:
-        release_links = [a['href'] for a in soup.find_all('a', href=True)
-                         if '/release/' in a['href'] and 'weekend' in a['href']]
-        if not release_links:
-            return None
-
-        match = re.search(r'rl\d+', release_links[0])
-        if not match:
-            return None
-        release_id = match.group()
-        weekend_url = f"https://www.boxofficemojo.com/release/{release_id}/weekend/"
-        time.sleep(0.5)
-        response2 = requests.get(weekend_url, headers=HEADERS, timeout=10)
-        if response2.status_code != 200:
-            return None
-
-        soup2 = BeautifulSoup(response2.text, 'html.parser')
-        tables = soup2.find_all('table')
-        if not tables:
-            return None
-
-        return pd.read_html(StringIO(str(tables[0])))[0]
-    except (requests.RequestException, ValueError) as e:
-        print(f"[mojo] weekly-grossing scrape failed for {imdb_id}: {e}")
-        return None
 
 def parse_and_fit_decay(df_weekly):
     """Parse Box Office Mojo's weekend table and fit an exponential decay curve.

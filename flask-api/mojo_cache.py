@@ -8,8 +8,8 @@ came from and re-parsed without re-downloading. Used by the seed backfill
 Pages per film:
   /title/<imdb>/               all-release totals, distributor, MPAA, the
                                ORIGINAL release's totals (re-releases like
-                               Avatar's would otherwise inflate the run) and a
-                               link to the domestic release
+                               Avatar's would otherwise inflate the run) and,
+                               for a single release, its per-market table
   /releasegroup/<gr>/          the original release's per-market table (each
                                international market's opening date and opening
                                weekend); only for titles with re-releases,
@@ -99,6 +99,13 @@ def _soup(html):
     return BeautifulSoup(html, 'html.parser') if html else None
 
 
+def cached_market_page(imdb_id):
+    """The cached page listing a film's markets, or None."""
+    title = _soup(_read_cached(f'/title/{imdb_id}/'))
+    group = original_group_path(title) if title is not None else None
+    return _soup(_read_cached(group)) if group else title
+
+
 def fetch_film(imdb_id, markets=False):
     """Download (or find cached) every page parse_film needs for one film;
     with markets=True also its big markets' release pages (for films the
@@ -108,14 +115,15 @@ def fetch_film(imdb_id, markets=False):
     if title is None:
         return 'no title page'
     group = original_group_path(title)
-    if group:
-        fetch(group)
-    rel = domestic_release_path(title)
+    market_page = _soup(fetch(group)) if group else title
+    if market_page is None:
+        return 'no release group page'
+    rel = domestic_release_path(market_page)
     if rel:
         fetch(rel)
-        fetch(domestic_daily_path(title))
+        fetch(domestic_daily_path(market_page))
     if markets:
-        for rl, _ in market_releases(_soup(fetch(group)) if group else title).values():
+        for rl, _ in market_releases(market_page).values():
             fetch(f'/release/{rl}/weekend/')
     return 'ok'
 
@@ -189,14 +197,14 @@ def parse_film(tmdb_id, imdb_id, charts=None):
     if title is None:
         return row, None
     group = original_group_path(title)
-    rel = domestic_release_path(title)
-    weeks = parse_weekends(_read_cached(rel)) if rel else None
     market_page = _soup(_read_cached(group)) if group else title
+    rel = domestic_release_path(market_page) if market_page is not None else None
+    weeks = parse_weekends(_read_cached(rel)) if rel else None
     row.update(film_facts(title, market_page, weeks))
     if market_page is not None:
         row.update(international_to_date(market_to_date(market_page, charts), row['us_release']))
     if rel:
-        row.update(opening_week_shape(_soup(_read_cached(domestic_daily_path(title)))))
+        row.update(opening_week_shape(_soup(_read_cached(domestic_daily_path(market_page)))))
     row['mojo_release'] = rel
     if weeks is not None:
         weeks.insert(0, 'tmdb_id', tmdb_id)

@@ -25,8 +25,9 @@ sys.path.insert(0, os.getcwd())
 import pandas as pd  # noqa: E402
 
 from app import build_feature_row  # noqa: E402
+from mojo_parse import LayoutError, domestic_opening  # noqa: E402
 from scraper import (TMDB_API_KEY, _tmdb_get, get_movie_details,  # noqa: E402
-                     get_opening_weekend, get_title_page)
+                     get_market_page, get_title_page)
 
 SEED_CSV = 'data/movies_final.csv'
 BACKFILL_UNTIL = os.getenv('BACKFILL_UNTIL', '2026-02-28')
@@ -63,7 +64,11 @@ def build(tmdb_id):
     if not imdb_id:
         return None, 'no imdb id'
     time.sleep(0.5)  # be polite to Box Office Mojo
-    opening = get_opening_weekend(imdb_id, get_title_page(imdb_id))
+    title_page = get_title_page(imdb_id)
+    try:
+        opening = domestic_opening(get_market_page(title_page)) if title_page is not None else None
+    except (ConnectionError, LayoutError) as e:
+        return None, f'mojo: {e}'
     if not opening:
         return None, 'no opening weekend'
     try:

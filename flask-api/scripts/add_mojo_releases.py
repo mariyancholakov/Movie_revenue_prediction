@@ -46,8 +46,8 @@ from bs4 import BeautifulSoup  # noqa: E402
 
 import mojo_cache  # noqa: E402
 from app import build_feature_row  # noqa: E402
-from mojo_parse import domestic_release_path  # noqa: E402
-from scraper import TMDB_API_KEY, _tmdb_get, get_movie_details, get_opening_weekend  # noqa: E402
+from mojo_parse import domestic_opening, domestic_release_path  # noqa: E402
+from scraper import TMDB_API_KEY, _tmdb_get, get_movie_details  # noqa: E402
 
 SEED_CSV = 'data/movies_final.csv'
 RELEASES_CSV = 'data/mojo_releases.csv'
@@ -101,8 +101,8 @@ def mojo_side(rl):
             return None, 'no title link'
         imdb_id = m.group(1)
         mojo_cache.fetch_film(imdb_id)
-        title = BeautifulSoup(mojo_cache._read_cached(f'/title/{imdb_id}/') or '', 'lxml')
-        if domestic_release_path(title) != f'/release/{rl}/weekend/':
+        market_page = mojo_cache.cached_market_page(imdb_id)
+        if market_page is None or domestic_release_path(market_page) != f'/release/{rl}/weekend/':
             return None, 're-release'
         return imdb_id, None
     except ConnectionError as e:
@@ -118,8 +118,8 @@ def tmdb_side(imdb_id):
     details = get_movie_details(movies[0]['id'])
     if not details or not details.get('release_date'):
         return None, 'tmdb details'
-    title = BeautifulSoup(mojo_cache._read_cached(f'/title/{imdb_id}/') or '', 'html.parser')
-    opening = get_opening_weekend(imdb_id, title)
+    market_page = mojo_cache.cached_market_page(imdb_id)
+    opening = domestic_opening(market_page) if market_page is not None else None
     if not opening:
         return None, 'no opening weekend'
     try:

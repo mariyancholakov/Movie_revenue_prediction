@@ -5,10 +5,10 @@ from flask_limiter.util import get_remote_address
 import joblib
 import pandas as pd
 import numpy as np
-from scraper import get_now_playing, get_upcoming, get_us_theatrical_date, get_movie_details, get_title_page, get_opening_weekend, get_weekly_grossing, parse_and_fit_decay, get_movie_page, get_franchise_features, get_mojo_page, MAX_RELEASE_AGE_DAYS, NOW_PLAYING_TTL, TMDB_API_KEY, _is_current_release, _tmdb_get
+from scraper import get_now_playing, get_upcoming, get_us_theatrical_date, get_movie_details, get_title_page, get_market_page, get_weekly_grossing, MojoUnavailable, parse_and_fit_decay, get_movie_page, get_franchise_features, get_mojo_page, MAX_RELEASE_AGE_DAYS, NOW_PLAYING_TTL, TMDB_API_KEY, _is_current_release, _tmdb_get
 from model_lib import DAILY_FEATURES, FRANCHISE_FEATURES, MAX_STAGE, RUN_FACTS, RunModel, credit_ids, run_weeks, track_records
-from mojo_parse import (domestic_daily_path, film_facts, international_to_date, market_releases,
-                        opening_week_shape, original_group_path, original_release_totals,
+from mojo_parse import (LayoutError, domestic_daily_path, domestic_opening, film_facts, international_to_date, market_releases,
+                        opening_week_shape, original_release_totals,
                         performance_totals, release_to_date, weekend_frame, weekend_table)
 import dataset
 from ttl_cache import MISSING, TTLCache
@@ -382,10 +382,6 @@ def track_history():
         return frame
 
 
-class MojoUnavailable(ConnectionError):
-    """Box Office Mojo didn't answer for a page a snapshot needs."""
-
-
 def market_to_date(market_page, us_release):
     """{market: [(Sunday, gross to date)]} for a film's big overseas markets,
     from each market release's weekend page (the same figures the training
@@ -406,7 +402,7 @@ def market_to_date(market_page, us_release):
     return out
 
 
-def mojo_snapshot(tmdb_id, details, title_page, weekly_data):
+def mojo_snapshot(tmdb_id, details, title_page, market_page, weekly_data):
     """The RunModel facts for a film priced live: Box Office Mojo facts
     (theaters, MPAA, distributor, international openings and gross to date,
     the weekends so far, the opening week day by day) and director/cast
@@ -416,10 +412,6 @@ def mojo_snapshot(tmdb_id, details, title_page, weekly_data):
     Raises ConnectionError rather than guess when a page it reads is
     unavailable: "no markets abroad" or "no track record" would quietly
     move the forecast, and the guess would be cached."""
-    group = original_group_path(title_page)
-    market_page = get_mojo_page(group) if group else title_page
-    if market_page is None:
-        raise MojoUnavailable(f"Box Office Mojo release group {group} unavailable")
     weeks = weekend_table(weekly_data) if weekly_data is not None else None
     facts = film_facts(title_page, market_page, weeks)
     snap = {k: facts.get(k) for k in ('open_theaters', 'mpaa', 'distributor')}
@@ -433,7 +425,7 @@ def mojo_snapshot(tmdb_id, details, title_page, weekly_data):
     # The opening week day by day; empty until Mojo has posted its Tuesday
     # (the opening call settles midweek), and the next refresh fills it in.
     snap.update(dict.fromkeys(DAILY_FEATURES))
-    daily_path = domestic_daily_path(title_page)
+    daily_path = domestic_daily_path(market_page)
     if daily_path:
         daily_page = get_mojo_page(daily_path)
         if daily_page is None:
@@ -447,10 +439,10 @@ def mojo_snapshot(tmdb_id, details, title_page, weekly_data):
     return snap
 
 
-def build_snapshot(tmdb_id, details, opening_weekend, title_page, weekly_data):
+def build_snapshot(tmdb_id, details, opening_weekend, title_page, market_page, weekly_data):
     """Everything any model reads for one film, JSON-safe for storage."""
     feats = features_to_json(build_feature_row(details, opening_weekend))
-    feats.update(mojo_snapshot(tmdb_id, details, title_page, weekly_data))
+    feats.update(mojo_snapshot(tmdb_id, details, title_page, market_page, weekly_data))
     return _json_safe(feats)
 
 def complete_snapshot(movie):
@@ -472,8 +464,9 @@ def complete_snapshot(movie):
         title_page = get_title_page(movie['imdb_id'])
         if title_page is None:
             raise MojoUnavailable(f"Box Office Mojo unavailable for {movie['tmdb_id']}")
-        weekly = get_weekly_grossing(movie['imdb_id'], title_page)
-        feats.update(mojo_snapshot(movie['tmdb_id'], details, title_page, weekly))
+        market_page = get_market_page(title_page)
+        weekly = get_weekly_grossing(market_page)
+        feats.update(mojo_snapshot(movie['tmdb_id'], details, title_page, market_page, weekly))
     feats = _json_safe(feats)
     supabase.table('movies').update({'features': feats}).eq('tmdb_id', movie['tmdb_id']).execute()
     movie['features'] = feats
@@ -688,7 +681,8 @@ def final_run(imdb_id):
     the movie-row fields to update ({} if Mojo can't supply it). A settled run
     is never re-scraped afterwards, and its stored weekends are otherwise only
     as fresh as the last time someone opened its page."""
-    weekly = get_weekly_grossing(imdb_id) if imdb_id else None
+    title_page = get_title_page(imdb_id) if imdb_id else None
+    weekly = get_weekly_grossing(get_market_page(title_page)) if title_page is not None else None
     decay_data = parse_and_fit_decay(weekly) if weekly is not None else None
     if not decay_data:
         return {}
@@ -772,7 +766,11 @@ def predict_for(tmdb_id):
         weekly_rows = stored_weeks(imdb_id)
         has_decay = movie.get('decay_rate') is not None and bool(weekly_rows)
 
-        predicted = live_prediction(movie)
+        # Stored without everything the model reads: scraped again in full
+        # below, rather than completed here first and then scraped anyway.
+        feats = movie.get('features') or {}
+        incomplete = movie.get('is_in_theaters') is True and any(c not in feats for c in MODEL_FEATURES)
+        predicted = movie.get('predicted_revenue') if incomplete else live_prediction(movie)
         if predicted != movie.get('predicted_revenue'):
             # Model changed since this row was written: keep the stored value in
             # step so Rankings and the eventual Ledger entry agree with the page.
@@ -806,7 +804,7 @@ def predict_for(tmdb_id):
 
         # Fresh + complete → serve straight from cache.
         new_weekend = movie.get('is_in_theaters') is True and weekend_posted_since(last_scraped, now)
-        if has_decay and age < FULL_TTL and not new_weekend:
+        if has_decay and age < FULL_TTL and not new_weekend and not incomplete:
             return {
                 **base,
                 'decay_curve': decay_curve_from_db(weekly_rows, movie['decay_rate'], movie.get('half_life')),
@@ -816,7 +814,7 @@ def predict_for(tmdb_id):
         # run the fit can't describe) is refreshed on a short TTL instead, and
         # in full: the snapshot's weekends are what the forecast is re-made
         # from, so refreshing only the chart would freeze the forecast.
-        if not has_decay and age < DECAY_RETRY_TTL:
+        if not has_decay and age < DECAY_RETRY_TTL and not incomplete:
             return {**base, 'decay_curve': None}, 200
 
         # else: stale → fall through to a full re-scrape below, keeping the
@@ -862,18 +860,22 @@ def predict_for(tmdb_id):
         if mojo_status == 404:
             return fail('no_us_release', 'Box Office Mojo has no page for this film.', 404)
         return fail('box_office_unavailable', 'Box Office Mojo is not responding.', 503)
-    opening_weekend = get_opening_weekend(imdb_id, title_page)
+    try:
+        market_page = get_market_page(title_page)
+        opening_weekend = domestic_opening(market_page)
+        weekly_data = get_weekly_grossing(market_page)
+    except (MojoUnavailable, LayoutError) as e:
+        print(f"[predict] {tmdb_id}: {e}")
+        return fail('box_office_unavailable', 'Box Office Mojo is not responding.', 503)
     if not opening_weekend:
         return fail('no_opening_weekend', 'No US opening weekend has been reported.', 404)
-
-    weekly_data = get_weekly_grossing(imdb_id, title_page)
     decay_data = parse_and_fit_decay(weekly_data) if weekly_data is not None else None
 
     try:
-        feats = build_snapshot(tmdb_id, details, opening_weekend, title_page, weekly_data)
+        feats = build_snapshot(tmdb_id, details, opening_weekend, title_page, market_page, weekly_data)
         predicted_revenue = score(feats)
-    except MojoUnavailable as e:
-        print(f"[predict] {e}")
+    except (MojoUnavailable, LayoutError) as e:
+        print(f"[predict] {tmdb_id}: {e}")
         return fail('box_office_unavailable', 'Box Office Mojo is not responding.', 503)
     except ConnectionError as e:
         print(f"[predict] {e}")

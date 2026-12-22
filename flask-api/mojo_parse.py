@@ -2,6 +2,11 @@
 seed backfill (scripts/scrape_mojo.py) so a film priced live is read exactly
 like the films the model learned from. Everything takes a parsed page
 (BeautifulSoup) and never fetches.
+
+Mojo redesigned its pages on 17-18 December 2026. The parsers read both
+layouts: the training pages cached before then are the old one. A page that
+matches neither raises LayoutError, since a fact read as "none" would quietly
+move the forecast and be stored.
 """
 import re
 from io import StringIO
@@ -12,30 +17,98 @@ import pandas as pd
 from model_lib import MAX_STAGE
 
 
+class LayoutError(ValueError):
+    """A Mojo page isn't laid out the way the parsers expect."""
+
+
 def _money(text):
     text = (text or '').replace('$', '').replace(',', '').strip()
     return int(text) if text.isdigit() else None
 
 
 def _int(text):
+    if isinstance(text, float):  # a column pandas read as numbers, with gaps
+        return None if np.isnan(text) else int(text)
     text = re.sub(r'[^\d]', '', str(text or ''))
     return int(text) if text else None
 
 
-def domestic_release_path(title):
-    """The original domestic release's weekend page. The title page links its
-    domestic opening figure to it."""
-    for a in title.find_all('a', href=True):
-        m = re.match(r'/release/(rl\d+)/weekend', a['href'])
-        if m:
-            return f'/release/{m.group(1)}/weekend/'
-    return None
+def _headers(table):
+    """The table's column names (without the tooltips some carry), or []. Not
+    just the first row: the old market tables open with the region's name."""
+    rows = [tr.find_all('th') for tr in table.find_all('tr')[:3]]
+    return [next(iter(th.stripped_strings), '') for th in max(rows, key=len, default=[])]
 
 
-def domestic_daily_path(title):
+# Mojo leaves out a column that would be empty all the way down. So a missing
+# column means "no figures", unless there is also one the parsers have never
+# seen: then it may have been renamed, and reading it as empty would be wrong.
+_COLUMNS = {
+    'market': {'Area', 'Region', 'Release Date', 'Opening Weekend', 'Opening', 'Gross', '% of Worldwide'},
+    'release group': {'Release Group', 'Rollout', 'Areas', 'Markets', 'Domestic', 'International', 'Worldwide'},
+    'weekend': {'Date', 'Rank', 'Weekend', '%± LW', 'Theaters', 'Change', 'Avg', 'To Date', 'Weekend #',
+                'Weekend.1', 'Estimated'},
+}
+
+
+def _check_columns(kind, columns, wanted):
+    """Raise LayoutError if a wanted column may have been renamed."""
+    missing, new = set(wanted) - set(columns), set(columns) - _COLUMNS[kind]
+    if missing and new:
+        raise LayoutError(f'Box Office Mojo {kind} table lacks {sorted(missing)} but has {sorted(new)}')
+
+
+_AREA_DATE = re.compile(r'(?:[A-Z][a-z]{2} )?([A-Z][a-z]{2} \d{1,2}, \d{4})$')  # 'Fri Mar 1, 2024'
+
+
+def _area_rows(soup):
+    """[(market, release id, release date, opening)] for every market release
+    on a title or release-group page, Domestic included. A title page with
+    re-releases lists only lifetime totals by area, which aren't releases."""
+    out, unread = [], 0
+    for tr in soup.find_all('tr'):
+        tds = tr.find_all('td')
+        a = tds[0].find('a', href=re.compile(r'^/release/rl')) if tds else None
+        if a is None:
+            continue
+        head = _headers(tr.find_parent('table'))
+        if len(head) != len(tds):
+            raise LayoutError(f'Box Office Mojo market table has columns {head} for {len(tds)} cells')
+        opening_name = 'Opening' if 'Opening' in head else 'Opening Weekend'  # old layout, new
+        _check_columns('market', head, ('Release Date', opening_name))
+        cells = {name: td.get_text(strip=True) for name, td in zip(head, tds)}
+        text = cells.get('Release Date', '')
+        m = _AREA_DATE.match(text)
+        released = pd.to_datetime(m.group(1), format='%b %d, %Y', errors='coerce') if m else pd.NaT
+        unread += bool(text) and pd.isna(released)
+        out.append((a.get_text(strip=True), re.match(r'/release/(rl\d+)', a['href']).group(1),
+                    released, _money(cells.get(opening_name))))
+    if out and unread == len(out):
+        raise LayoutError('Box Office Mojo market release dates not in the expected format')
+    return out
+
+
+def domestic_release_path(market_page):
+    """The original domestic release's weekend page, from the page listing
+    the film's markets (original_group_path's for a title with re-releases,
+    else the title page). None for a film with no US release."""
+    rl = next((rl for name, rl, _, _ in _area_rows(market_page) if name == 'Domestic'), None)
+    return f'/release/{rl}/weekend/' if rl else None
+
+
+def domestic_daily_path(market_page):
     """The original domestic release's day-by-day page."""
-    path = domestic_release_path(title)
+    path = domestic_release_path(market_page)
     return path.replace('/weekend/', '/') if path else None
+
+
+def domestic_opening(market_page):
+    """The original US opening weekend, or None if none is reported."""
+    return next((o for name, _, _, o in _area_rows(market_page) if name == 'Domestic'), None)
+
+
+_DAYS = {'Fri': 'Friday', 'Sat': 'Saturday', 'Sun': 'Sunday', 'Mon': 'Monday', 'Tue': 'Tuesday',
+         'Wed': 'Wednesday', 'Thu': 'Thursday'}
 
 
 def opening_week_shape(daily_page):
@@ -54,10 +127,15 @@ def opening_week_shape(daily_page):
     if table is None:
         return {}
     df = pd.read_html(StringIO(str(table)))[0]
-    if 'Daily' not in df or 'DOW' not in df:
+    if 'Daily' not in df:
         return {}
+    # The day has its own column in the old layout and opens the date
+    # ('Fri Mar 1') in the new one.
+    dows = df['DOW'] if 'DOW' in df else df['Date'].astype(str).str[:3].map(_DAYS)
+    if dows.head(12).isna().any():
+        raise LayoutError('Box Office Mojo daily table has no weekdays')
     first = {}
-    for dow, gross in zip(df['DOW'].head(12), df['Daily'].head(12)):
+    for dow, gross in zip(dows.head(12), df['Daily'].head(12)):
         first.setdefault(dow, _money(str(gross)))
     days = [first.get(d) for d in ('Friday', 'Saturday', 'Sunday', 'Monday', 'Tuesday')]
     if not all(days):
@@ -81,14 +159,7 @@ def original_group_path(title):
 def market_rows(soup):
     """[(market, release date, opening)] for every market row on a title or
     release-group page, Domestic included."""
-    out = []
-    for tr in soup.find_all('tr'):
-        tds = tr.find_all('td')
-        if len(tds) != 4 or not tds[0].find('a', href=re.compile(r'^/release/rl')):
-            continue
-        released = pd.to_datetime(tds[1].get_text(strip=True), format='%b %d, %Y', errors='coerce')
-        out.append((tds[0].get_text(strip=True), released, _money(tds[2].get_text())))
-    return out
+    return [(name, released, opening) for name, _, released, opening in _area_rows(soup)]
 
 
 # The overseas markets whose gross to date the model reads: about two thirds
@@ -104,13 +175,9 @@ def market_releases(soup):
     """{market: (release id, release date)} for the INTL_TD_MARKETS on a title
     or release-group page."""
     out = {}
-    for tr in soup.find_all('tr'):
-        tds = tr.find_all('td')
-        a = tds[0].find('a', href=re.compile(r'^/release/rl')) if len(tds) == 4 else None
-        name = tds[0].get_text(strip=True) if a else None
+    for name, rl, released, _ in _area_rows(soup):
         if name in INTL_TD_MARKETS and name not in out:
-            released = pd.to_datetime(tds[1].get_text(strip=True), format='%b %d, %Y', errors='coerce')
-            out[name] = (re.match(r'/release/(rl\d+)', a['href']).group(1), released)
+            out[name] = (rl, released)
     return out
 
 
@@ -135,7 +202,7 @@ def chart_to_date(chart_soup, sunday):
     table = chart_soup.find('table') if chart_soup is not None else None
     if table is None:
         return []
-    head = [th.get_text(strip=True) for th in table.find_all('tr')[0].find_all('th')]
+    head = _headers(table)
     if 'Total Gross' not in head:
         return []
     col = head.index('Total Gross')
@@ -196,38 +263,60 @@ def original_release_totals(title):
         if 'Release Group' not in table.get_text():
             continue
         df = pd.read_html(StringIO(str(table)))[0]
+        _check_columns('release group', df.columns, ('Domestic', 'International', 'Worldwide'))
         orig = df[df['Release Group'] == 'Original Release']
         row = (orig if len(orig) else df).iloc[0]
-        return (_money(row['Domestic']), _money(row['International']),
-                _money(row['Worldwide']), len(df))
+        return tuple(_money(row.get(c)) for c in ('Domestic', 'International', 'Worldwide')) + (len(df),)
     return None
 
 
-def summary_values(soup):
-    """The 'Summary Details' block as {label: text}."""
-    out = {}
+def distributor_and_rating(soup):
+    """(US distributor, MPAA rating) from a title page, None for either Mojo
+    doesn't give."""
+    hero = soup.find('div', class_='mojo-hero-body')
+    if hero:
+        distributor = rating = None
+        for li in hero.select('.mojo-hero-distributor li'):
+            text = li.get_text(' ', strip=True)
+            if text.startswith('Domestic Distributor:'):
+                distributor = text.split(':', 1)[1].strip() or None
+        # Rating, running time and genres, unlabelled; any may be missing.
+        for li in hero.select('.mojo-title-meta:not(.mojo-hero-distributor) li'):
+            text = li.get_text(' ', strip=True)
+            if 'mojo-title-meta-genres' not in li.get('class', []) and not re.search(r'\d+ (hr|min)\b', text):
+                rating = rating or text or None
+        return distributor, rating
+    # The old layout's 'Summary Details' block.
     div = soup.find('div', class_=re.compile('mojo-summary-values'))
     if not div:
-        return out
+        raise LayoutError('Box Office Mojo title page has no summary')
+    vals = {}
     for row in div.find_all('div', recursive=False):
         spans = row.find_all('span', recursive=False)
         if len(spans) >= 2:
-            out[spans[0].get_text(strip=True)] = spans[1].get_text(' ', strip=True)
-    return out
+            vals[spans[0].get_text(strip=True)] = spans[1].get_text(' ', strip=True)
+    return ((vals.get('Domestic Distributor') or '').replace('See full company information', '').strip() or None,
+            vals.get('MPAA'))
 
 
 def performance_totals(soup):
-    """(domestic, international, worldwide) from the performance summary.
-    International is None when Mojo has no foreign figures."""
-    div = soup.find('div', class_=re.compile('mojo-performance-summary-table'))
+    """(domestic, international, worldwide) over all releases, from a title
+    page. International is None when Mojo has no foreign figures."""
     vals = {}
-    if div:
-        for block in div.find_all('div', recursive=False):
-            label = block.find('span', class_='a-size-small')
-            money = block.find('span', class_='money')
-            if label is not None:
-                key = label.get_text(' ', strip=True).split('(')[0].strip().lower()
-                vals[key] = _money(money.get_text()) if money else None
+    blocks = soup.select('.mojo-hero-totals .mojo-hero-total')
+    if blocks:
+        label_class = 'mojo-hero-total-label'
+    else:  # the old layout, whose block name the new one uses for something else
+        div = soup.find('div', class_=re.compile('mojo-performance-summary-table'))
+        if soup.find('div', class_='mojo-hero-body') is None and div is not None:
+            blocks = div.find_all('div', recursive=False)
+        label_class = 'a-size-small'
+    for block in blocks:
+        label = block.find('span', class_=label_class)
+        money = block.find('span', class_='money')
+        if label is not None:
+            key = label.get_text(' ', strip=True).split('(')[0].strip().lower()
+            vals[key] = _money(money.get_text()) if money else None
     return vals.get('domestic'), vals.get('international'), vals.get('worldwide')
 
 
@@ -286,8 +375,8 @@ def weekend_frame(soup):
     or None. Not just the first table: a market release too new for a
     weekend has only a rankings table there."""
     for table in soup.find_all('table') if soup is not None else []:
-        head = [th.get_text(strip=True) for th in table.find_all('th')]
-        if 'To Date' in head and head.count('Weekend') >= 2:
+        head = _headers(table)
+        if 'To Date' in head and 'Weekend' in head:
             return pd.read_html(StringIO(str(table)))[0]
     return None
 
@@ -296,8 +385,9 @@ def weekend_table(df):
     """Mojo's raw weekend table (pd.read_html) as clean numbers: week,
     weekend_gross, theaters, to_date (domestic gross to date, weekdays
     included), sorted by week, one row per weekend. The table has two
-    "Weekend" headers: pandas names the gross column 'Weekend' and the
-    weekend-number column 'Weekend.1'.
+    "Weekend" headers in the old layout: pandas names the gross column 'Weekend'
+    and the weekend-number column 'Weekend.1', which the new one calls
+    'Weekend #'.
 
     Holiday long weekends are listed several times ("Thanksgiving 5-Day",
     "4-Day", "3-Day"); weekends are numbered by date (weekend_numbers) and
@@ -305,7 +395,11 @@ def weekend_table(df):
     measured over, is kept. Rows before the first one Mojo numbers are sneak
     previews (Aquaman's, a week before it opened) and are dropped: the opening
     weekend is weekend 1."""
-    numbered = pd.to_numeric(df.get('Weekend.1'), errors='coerce').notna().values
+    number = 'Weekend.1' if 'Weekend.1' in df else 'Weekend #'
+    _check_columns('weekend', df.columns, ('Date', 'Weekend', 'To Date', 'Theaters', number))
+    # Without either column every row is empty of it (see _COLUMNS).
+    df = df.reindex(columns=[*df.columns, *({'Theaters', number} - set(df.columns))])
+    numbered = pd.to_numeric(df[number], errors='coerce').notna().values
     df = df.iloc[numbered.argmax():] if numbered.any() else df.iloc[:0]
     numbers = weekend_numbers(df['Date'])
     spans = [_span(t) for t in df['Date']]
@@ -328,12 +422,7 @@ def film_facts(title, market_page, weeks):
     original release group's page for a title with re-releases, else the
     title page; None if unavailable); `weeks`: weekend_table() of the
     domestic release, or None."""
-    summ = summary_values(title)
-    row = {
-        'distributor': (summ.get('Domestic Distributor') or '')
-        .replace('See full company information', '').strip() or None,
-        'mpaa': summ.get('MPAA'),
-    }
+    row = dict(zip(('distributor', 'mpaa'), distributor_and_rating(title)))
     row['dom_all'], row['intl_all'], row['ww_all'] = performance_totals(title)
     orig = original_release_totals(title)
     if orig:
@@ -343,6 +432,8 @@ def film_facts(title, market_page, weeks):
         row['n_release_groups'] = 1
 
     markets = market_rows(market_page) if market_page is not None else []
+    if row['ww_all'] is None and any(opening for _, _, opening in markets):
+        raise LayoutError('Box Office Mojo title page has openings but no worldwide total')
     us = [d for name, d, _ in markets if name == 'Domestic']
     row['us_release'] = us[0] if us else pd.NaT
     row.update(international_openings(markets, row['us_release']))
