@@ -213,7 +213,7 @@ export function LeaderboardClient({ initial }: { initial: LeaderboardData }) {
                       return (
                         <Link
                           key={entry.tmdb_id}
-                          href={`/movie/${entry.tmdb_id}`}
+                          href={`/movie/${entry.tmdb_id}`} prefetch={false}
                           data-mrow
                           className="no-underline text-inherit block group ledger-row border-t border-rule"
                         >
@@ -275,7 +275,7 @@ export function LeaderboardClient({ initial }: { initial: LeaderboardData }) {
               return (
                 <Link
                   key={entry.tmdb_id}
-                  href={`/movie/${entry.tmdb_id}`}
+                  href={`/movie/${entry.tmdb_id}`} prefetch={false}
                   data-row
                   className="no-underline text-inherit block group ledger-row border-t border-rule"
                 >

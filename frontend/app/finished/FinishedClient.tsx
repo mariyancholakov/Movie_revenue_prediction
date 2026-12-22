@@ -170,7 +170,7 @@ export function FinishedClient({ initial }: { initial: FinishedEntry[] | null })
               const predPct = (entry.predicted_revenue / maxVal) * 100;
 
               return (
-                <Link key={entry.tmdb_id} href={`/movie/${entry.tmdb_id}`} data-row className="no-underline text-inherit block group ledger-row border-t border-rule">
+                <Link key={entry.tmdb_id} href={`/movie/${entry.tmdb_id}`} prefetch={false} data-row className="no-underline text-inherit block group ledger-row border-t border-rule">
                   <div className={`${ROW} py-4`}>
                     <div className={`${COL.poster} border border-ink/30`}>
                       <Poster src={entry.poster} alt={entry.title} width={46} height={69} className="object-cover block" />

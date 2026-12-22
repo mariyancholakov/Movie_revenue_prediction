@@ -30,7 +30,7 @@ export function OpeningSoon({ films }: { films: Upcoming[] }) {
       <ul className="list-none m-0 p-0 grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-x-5 gap-y-8">
         {films.map(film => (
           <li key={film.tmdb_id}>
-            <Link href={`/movie/${film.tmdb_id}`} className="block no-underline text-inherit group">
+            <Link href={`/movie/${film.tmdb_id}`} prefetch={false} className="block no-underline text-inherit group">
               <div className="relative aspect-[2/3] w-full plate overflow-hidden bg-panel">
                 <Poster src={film.poster} alt={film.title} fill sizes="(max-width: 640px) 50vw, (max-width: 1024px) 25vw, 200px" className="object-cover" loading="lazy" />
               </div>

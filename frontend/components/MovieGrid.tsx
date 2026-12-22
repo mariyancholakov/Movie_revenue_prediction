@@ -127,7 +127,7 @@ export function MovieGrid({
           {filteredMovies.map((movie, i) => (
             <Link
               key={movie.tmdb_id}
-              href={`/movie/${movie.tmdb_id}`}
+              href={`/movie/${movie.tmdb_id}`} prefetch={false}
               data-card
               className="block no-underline text-inherit group"
             >

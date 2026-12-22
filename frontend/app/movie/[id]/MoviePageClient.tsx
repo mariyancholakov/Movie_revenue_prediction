@@ -108,7 +108,7 @@ export function MoviePageClient({ tmdbId, initialMovie, initiallyMissing }: Movi
               <h2 className="font-display text-ink text-title font-bold m-0 mb-5">See Also</h2>
               <div className="flex flex-wrap gap-x-4 gap-y-6">
                 {similarMovies.map(m => (
-                  <Link key={m.tmdb_id} href={`/movie/${m.tmdb_id}`} className="no-underline text-inherit group block w-[96px]">
+                  <Link key={m.tmdb_id} href={`/movie/${m.tmdb_id}`} prefetch={false} className="no-underline text-inherit group block w-[96px]">
                     <div className="plate w-[96px] overflow-hidden bg-panel">
                       <Poster
                         src={m.poster}
