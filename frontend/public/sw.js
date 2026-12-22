@@ -2,10 +2,10 @@
 // screen instant and lets the last edition you opened be read offline.
 //   pages        network first (3s), else the copy kept from last time
 //   /_next/static  never changes for a given URL: kept, served from the cache
-//   posters      shown from the cache at once, refreshed behind it
+//   posters      from TMDB; the last 120 are kept
 //   API lists    network first (4s), else the copy kept from last time
 // Bump VERSION to drop every kept copy.
-const VERSION = 'v1';
+const VERSION = 'v2';
 const PAGES = `pages-${VERSION}`;
 const STATIC = `static-${VERSION}`;
 const DATA = `data-${VERSION}`;
@@ -31,7 +31,9 @@ self.addEventListener('fetch', event => {
     event.respondWith(networkFirst(request, PAGES, 3000, offlinePage));
   } else if (url.origin === self.location.origin) {
     if (url.pathname.startsWith('/_next/static/')) event.respondWith(cacheFirst(request, STATIC));
-    else if (url.pathname.startsWith('/_next/image')) event.respondWith(staleWhileRevalidate(request, IMAGES, IMAGE_LIMIT));
+  } else if (url.hostname === 'image.tmdb.org') {
+    // Asked for with CORS, so the answer can be read and kept; a poster never changes at its URL.
+    event.respondWith(cacheFirst(new Request(request.url, { mode: 'cors', credentials: 'omit' }), IMAGES, IMAGE_LIMIT));
   } else if (url.pathname.startsWith('/api/')) {
     event.respondWith(networkFirst(request, DATA, 4000));
   }
@@ -55,29 +57,21 @@ async function networkFirst(request, cacheName, ms, fallback) {
   }
 }
 
-async function cacheFirst(request, cacheName) {
+async function cacheFirst(request, cacheName, limit) {
   const cache = await caches.open(cacheName);
   const kept = await cache.match(request);
   if (kept) return kept;
   const response = await fetch(request);
-  if (response.ok) cache.put(request, response.clone());
-  return response;
-}
-
-async function staleWhileRevalidate(request, cacheName, limit) {
-  const cache = await caches.open(cacheName);
-  const kept = await cache.match(request);
-  const fresh = fetch(request).then(async response => {
-    if (response.ok) {
-      await cache.put(request, response.clone());
+  if (response.ok) {
+    await cache.put(request, response.clone());
+    if (limit) {
       const keys = await cache.keys();
       for (const old of keys.slice(0, Math.max(0, keys.length - limit))) await cache.delete(old);
     }
-    return response;
-  });
-  if (kept) { fresh.catch(() => {}); return kept; }
-  return fresh;
+  }
+  return response;
 }
+
 
 // A page never opened before, with no signal: the front page if it was kept,
 // otherwise a plain notice.

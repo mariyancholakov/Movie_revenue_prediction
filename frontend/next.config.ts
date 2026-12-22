@@ -4,13 +4,11 @@ import { PHASE_PRODUCTION_BUILD } from "next/constants";
 const nextConfig: NextConfig = {
   devIndicators: false, // the dev-mode "N" badge covers the page corner
   images: {
-    remotePatterns: [
-      {
-        protocol: "https",
-        hostname: "image.tmdb.org",
-        pathname: "/t/p/**",
-      },
-    ],
+    // TMDB's own poster sizes, not Vercel's metered optimizer (lib/posterLoader.ts).
+    loader: "custom",
+    loaderFile: "./lib/posterLoader.ts",
+    imageSizes: [92, 154, 185],
+    deviceSizes: [342, 500, 780],
   },
 };
 
