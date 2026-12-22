@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import { Poster } from '@/components/Poster';
 import type { Movie } from '@/components/types';
 import { fmtMoney } from '@/lib/money';
-import { fetchList } from '@/lib/serverApi';
+import { fetchList, FILM_FOR, LISTS_FOR, orKeepLast } from '@/lib/serverApi';
 import { SITE_URL } from '@/lib/site';
 
 // A film's forecast as a small box other sites frame (docs: /api-docs). Just
@@ -13,6 +13,12 @@ export const metadata: Metadata = {
   robots: { index: false },
 };
 
+// No film is built ahead; each is rendered on its first visit and then kept.
+// Without this every visit, and every crawler, would run a function.
+export function generateStaticParams() {
+  return [];
+}
+
 type Ranked = { tmdb_id: number; predicted_revenue: number; opening_weekend: number };
 type Settled = { tmdb_id: number; predicted_revenue: number; actual_revenue: number };
 
@@ -20,9 +26,9 @@ export default async function EmbedPage({ params }: { params: Promise<{ id: stri
   const { id } = await params;
   const tmdbId = Number(id);
   const [movie, ranked, settled] = await Promise.all([
-    /^\d+$/.test(id) ? fetchList<Movie>(`/api/movie/${tmdbId}`, 3600) : null,
-    fetchList<Ranked[]>('/api/leaderboard', 300),
-    fetchList<Settled[]>('/api/finished', 300),
+    /^\d+$/.test(id) ? fetchList<Movie>(`/api/movie/${tmdbId}`, FILM_FOR) : null,
+    fetchList<Ranked[]>('/api/leaderboard', LISTS_FOR).then(orKeepLast),
+    fetchList<Settled[]>('/api/finished', LISTS_FOR).then(orKeepLast),
   ]);
   const live = ranked?.find(r => r.tmdb_id === tmdbId);
   const done = settled?.find(r => r.tmdb_id === tmdbId);

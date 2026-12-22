@@ -1,6 +1,6 @@
 import { FinishedClient, type FinishedEntry } from './FinishedClient';
-import { fetchList } from '@/lib/serverApi';
+import { fetchList, LISTS_FOR, orKeepLast } from '@/lib/serverApi';
 
 export default async function FinishedPage() {
-  return <FinishedClient initial={await fetchList<FinishedEntry[]>('/api/finished', 300)} />;
+  return <FinishedClient initial={orKeepLast(await fetchList<FinishedEntry[]>('/api/finished', LISTS_FOR))} />;
 }

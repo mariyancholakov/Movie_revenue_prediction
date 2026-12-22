@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Movie } from '@/components/types';
 import { fmtMoney } from '@/lib/money';
-import { fetchList } from '@/lib/serverApi';
+import { fetchList, FILM_FOR, LISTS_FOR, orKeepLast } from '@/lib/serverApi';
 
 // The card a film's link unfurls into (WhatsApp, iMessage, X, Slack): the
 // poster and the model's call, set like a ledger entry. The call comes from
@@ -22,6 +22,12 @@ const fonts = Promise.all([
   readFile(join(fontDir, 'libre-franklin-latin-600-normal.woff')),
 ]);
 
+// No film is built ahead; each is rendered on its first visit and then kept.
+// Without this every visit, and every crawler, would run a function.
+export function generateStaticParams() {
+  return [];
+}
+
 type Ranked = { tmdb_id: number; predicted_revenue: number; opening_weekend: number };
 type Settled = { tmdb_id: number; predicted_revenue: number; actual_revenue: number };
 
@@ -29,9 +35,9 @@ export default async function Image({ params }: { params: Promise<{ id: string }
   const { id } = await params;
   const tmdbId = Number(id);
   const [movie, ranked, settled, [bodoni, courier, franklin]] = await Promise.all([
-    fetchList<Movie>(`/api/movie/${tmdbId}`, 3600),
-    fetchList<Ranked[]>('/api/leaderboard', 300),
-    fetchList<Settled[]>('/api/finished', 300),
+    fetchList<Movie>(`/api/movie/${tmdbId}`, FILM_FOR),
+    fetchList<Ranked[]>('/api/leaderboard', LISTS_FOR).then(orKeepLast),
+    fetchList<Settled[]>('/api/finished', LISTS_FOR).then(orKeepLast),
     fonts,
   ]);
   const live = ranked?.find(r => r.tmdb_id === tmdbId);

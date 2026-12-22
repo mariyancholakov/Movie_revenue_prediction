@@ -2,8 +2,15 @@ import type { Metadata } from 'next';
 import { MoviePageClient } from './MoviePageClient';
 import type { Movie } from '@/components/types';
 import { API_URL } from '@/lib/api';
+import { FILM_FOR } from '@/lib/serverApi';
 
 type Props = { params: Promise<{ id: string }> };
+
+// No film is built ahead; each is rendered on its first visit and then kept.
+// Without this every visit, and every crawler, would run a function.
+export function generateStaticParams() {
+  return [];
+}
 
 // Server-side lookup shared by generateMetadata and the page. Next memoizes the
 // identical fetch, so the API is hit once per render. 'missing' = the API said
@@ -16,7 +23,7 @@ async function loadMovie(id: string): Promise<Movie | 'missing' | null> {
   try {
     const res = await fetch(`${API_URL}/api/movie/${id}`, {
       headers: key ? { 'X-Internal-Key': key } : undefined,
-      next: { revalidate: 3600 },
+      next: { revalidate: FILM_FOR },
     });
     if (res.status === 404) return 'missing';
     if (!res.ok) return null;
